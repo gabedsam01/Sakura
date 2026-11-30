@@ -148,7 +148,7 @@ size_t Scheduler::CommandChunk::RecordBurst(const BurstDrawParams* draws, size_t
 }
 
 void Scheduler::FlushDrawBurst() {
-    if (draw_burst.empty()) {
+    if (draw_burst.empty() || draw_burst_flushing) {
         return;
     }
     const size_t total = draw_burst.size();
@@ -173,6 +173,7 @@ void Scheduler::FlushDrawBurst() {
         }
         return;
     }
+    draw_burst_flushing = true;
     size_t offset = 0;
     while (offset < total) {
         const size_t recorded =
@@ -186,6 +187,7 @@ void Scheduler::FlushDrawBurst() {
         }
     }
     draw_burst.clear();
+    draw_burst_flushing = false;
 }
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
@@ -229,8 +231,9 @@ void Scheduler::WaitSerial(u64 serial) {
 
 void Scheduler::DispatchWork() {
     // Nothing pending may be stranded outside the chunk that is about to be handed over: fold
-    // the open draw burst into it first. FlushDrawBurst re-enters DispatchWork only after it has
-    // emptied the packet, so this cannot recurse past one level.
+    // the open draw burst into it first. When FlushDrawBurst itself runs out of chunk space it
+    // calls back in here with draw_burst_flushing set, so the nested call only hands the chunk
+    // over instead of re-recording the same packet.
     FlushDrawBurst();
     if (chunk && !chunk->Empty()) {
         {

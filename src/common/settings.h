@@ -491,7 +491,9 @@ struct Values {
     // Skips re-deriving the fixed-function pipeline state on draws where the guest wrote no
     // register that can reach the pipeline key, so a steady-state draw only re-emits the draw
     // command itself. Requires the full extended dynamic state set; a no-op without it.
-    SwitchableSetting<bool> renderer_maxwell_bypass{linkage, false, "renderer_maxwell_bypass",
+    // Config key is "_v2": an earlier build force-saved true into user configs (black screens on
+    // Mali); the new key drops that stale value and starts from the default again.
+    SwitchableSetting<bool> renderer_maxwell_bypass{linkage, false, "renderer_maxwell_bypass_v2",
                                                     Category::RendererDebug,
                                                     Specialization::Default, true, true};
     // Expresses a full-surface guest clear as the render pass's load operation instead of loading
@@ -661,8 +663,10 @@ struct Values {
     // straight into the persistently mapped buffer instead of staging + vkCmdCopyBuffer. Saves a
     // full copy over LPDDR5 and the TileFlowBreak::BufferCopy render-pass split. Falls back to the
     // staging path automatically when the buffer memory is not mapped and coherent.
+    // Off by default: the memcpy lands immediately on the render thread, ahead of draws already
+    // recorded (or in flight on the GPU) that still read the old contents of the same range.
     SwitchableSetting<bool> renderer_uma_zero_copy{
-        linkage, true, "renderer_uma_zero_copy", Category::RendererDebug,
+        linkage, false, "renderer_uma_zero_copy", Category::RendererDebug,
         Specialization::Default, true, true};
     // Descriptor-set reuse cache: GraphicsPipeline::ConfigureDraw keeps the last few committed
     // VkDescriptorSets per pipeline, keyed on a hash of the descriptor payload. When a material
@@ -677,8 +681,10 @@ struct Values {
     // big-page translations between the two-level page-table walks. Vertex/UBO/texture validation
     // bursts translate the same few GPU pages many times per frame; the cache is invalidated on
     // every mapping change, so it cannot serve a stale mapping. Turn off to always walk the page
-    // tables.
-    SwitchableSetting<bool> renderer_fast_tlb{linkage, true, "renderer_fast_tlb",
+    // tables. Off by default: the fill does not prove the page is big-page mapped (a small-page
+    // window whose first page is big-page aligned gets cached linearly), and a 16-byte atomic is
+    // not lock-free on AArch64 without LSE2, so a hit is not cheaper than the table walk.
+    SwitchableSetting<bool> renderer_fast_tlb{linkage, false, "renderer_fast_tlb",
                                               Category::RendererDebug,
                                               Specialization::Default, true, true};
     // Presents the frame that is already on screen instead of re-compositing it when the layer
@@ -1227,7 +1233,7 @@ struct Values {
     Setting<GpuLogLevel> gpu_log_level{linkage, GpuLogLevel::Off, "gpu_log_level",
                                        Category::Debugging};
     Setting<bool> gpu_log_vulkan_calls{linkage, true, "gpu_log_vulkan_calls", Category::Debugging};
-    Setting<bool> gpu_log_shader_dumps{linkage, true, "gpu_log_shader_dumps", Category::Debugging}; // TEMP_DEBUG
+    Setting<bool> gpu_log_shader_dumps{linkage, false, "gpu_log_shader_dumps", Category::Debugging};
     Setting<bool> gpu_log_memory_tracking{linkage, true, "gpu_log_memory_tracking",
                                            Category::Debugging};
     Setting<bool> gpu_log_driver_debug{linkage, true, "gpu_log_driver_debug", Category::Debugging};

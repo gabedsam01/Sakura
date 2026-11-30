@@ -555,6 +555,9 @@ private:
     /// vkCmdDrawIndexed (true) or vkCmdDraw (false) for the open packet. Splitting by command form
     /// keeps the executed packet loop branch-free per draw.
     bool draw_burst_indexed = false;
+    /// Set while FlushDrawBurst hands a full chunk over: the nested DispatchWork must not
+    /// re-flush the packet that is still being recorded.
+    bool draw_burst_flushing = false;
     // Written and consumed only on the scheduler worker thread. These let Mali use
     // resource-scoped barriers instead of flushing unrelated memory after each submit.
     static constexpr size_t MAX_TRACKED_UPLOAD_BUFFERS = 8;

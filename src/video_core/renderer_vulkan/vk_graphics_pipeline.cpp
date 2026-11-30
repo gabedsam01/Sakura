@@ -659,9 +659,12 @@ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         Settings::values.renderer_descriptor_cache.GetValue()) {
         const u64 payload_hash{Common::CityHash64(reinterpret_cast<const char*>(descriptor_data),
                                                   descriptor_data_size)};
-        const u64 gpu_tick{scheduler.GetMasterSemaphore().KnownGpuTick()};
-        std::erase_if(descriptor_set_cache, [gpu_tick](const DescriptorSetCacheEntry& entry) {
-            return gpu_tick >= entry.guard_tick;
+        // Reuse a set only inside the command buffer that committed it. The pool guards a set
+        // with the tick it was committed at, so rebinding it from a later submission would let
+        // the pool recycle (and the worker rewrite) it while that later submission still reads it.
+        const u64 current_tick{scheduler.CurrentTick()};
+        std::erase_if(descriptor_set_cache, [current_tick](const DescriptorSetCacheEntry& entry) {
+            return entry.guard_tick != current_tick;
         });
         for (const DescriptorSetCacheEntry& entry : descriptor_set_cache) {
             if (entry.payload_hash == payload_hash) {
@@ -678,6 +681,9 @@ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             }
             descriptor_set_cache.push_back({payload_hash, descriptor_set, guard_tick});
         }
+    } else if (descriptor_set_layout && !uses_push_descriptor && bind_descriptors) {
+        // Cache disabled: still commit and bind a fresh set for every draw.
+        descriptor_set = descriptor_allocator.Commit();
     }
     scheduler.Record([this, descriptor_data, descriptor_set, update_descriptors, bind_pipeline,
                       bind_descriptors,

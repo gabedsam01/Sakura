@@ -33,7 +33,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
     SHADOW_COMPARE_BYPASS("shadow_compare_bypass"),
     SHADOW_COMPARE_MANUAL_FLIP("shadow_compare_manual_flip"),
     FORCE_STATIC_VERTEX_INPUT("force_static_vertex_input"),
-    RENDERER_MAXWELL_BYPASS("renderer_maxwell_bypass"),
+    RENDERER_MAXWELL_BYPASS("renderer_maxwell_bypass_v2"),
     RENDERER_CLEAR_LOADOP("renderer_clear_loadop"),
     RENDERER_CLEAR_LOADOP_PARTIAL("renderer_clear_loadop_partial"),
     RENDERER_DRS("renderer_drs"),
