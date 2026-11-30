@@ -261,7 +261,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     // the one captured when the displayed frame was composed (see renderer_static_frame_skip).
     ++total_draws;
 
-    GraphicsPipeline* const pipeline{pipeline_cache.CurrentGraphicsPipeline()};
+    GraphicsPipeline* const pipeline{pipeline_cache.CurrentGraphicsPipeline(is_indexed)};
     if (!pipeline) {
         return;
     }
@@ -274,14 +274,20 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     // Re-deriving them would read every guest descriptor again, re-resolve every image view and
     // rewrite identical descriptor sets for a draw that repeats, and the dynamic state would be
     // re-emitted with values the command stream already carries.
+    // Snapshot before Configure: a write that bumps the epoch later is caught by the next draw.
+    const u64 epoch_snapshot = invalidation_epoch.load(std::memory_order_acquire);
     bool reuse_draw_state = false;
     if (Settings::values.renderer_draw_state_cache.GetValue()) {
         reuse_draw_state = cached_pipeline == pipeline && cached_engine == maxwell3d &&
                            cached_is_indexed == is_indexed &&
                            cached_topology == maxwell3d->draw_manager.draw_state.topology &&
                            cached_register_epoch == maxwell3d->register_epoch &&
-                           cached_invalidation_epoch == invalidation_epoch &&
+                           cached_invalidation_epoch == epoch_snapshot &&
                            cached_renderpass_serial == scheduler.RenderPassSerial() &&
+                           // Inline-index draws and HLE indirect macros change the index data
+                           // without bumping register_epoch.
+                           maxwell3d->draw_manager.draw_state.inline_index_draw_indexes.empty() &&
+                           !(is_indexed && maxwell3d->dirty.flags[VideoCommon::Dirty::IndexBuffer]) &&
                            // register_epoch deliberately ignores const-buffer DATA writes, and
                            // texture/sampler handles live inside const buffers. Re-read just
                            // those handle words so a game that swaps only a texture handle
@@ -302,7 +308,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         cached_is_indexed = is_indexed;
         cached_topology = maxwell3d->draw_manager.draw_state.topology;
         cached_register_epoch = maxwell3d->register_epoch;
-        cached_invalidation_epoch = invalidation_epoch;
+        cached_invalidation_epoch = epoch_snapshot;
         cached_renderpass_serial = scheduler.RenderPassSerial();
 
         // Dynamic state belongs to the same steady-state group. An unchanged register epoch means
@@ -885,8 +891,12 @@ void RasterizerVulkan::DispatchCompute() {
         const auto [buffer, offset] =
             buffer_cache.ObtainBuffer(*indirect_address, 12, sync_info, post_op);
         scheduler.RequestOutsideRenderPassOperationContext(TileFlowBreak::ComputePass);
-        scheduler.Record([indirect_buffer = buffer->Handle(),
+        scheduler.Record([pipeline, indirect_buffer = buffer->Handle(),
                           indirect_offset = offset](vk::CommandBuffer cmdbuf) {
+            // Driver-rejected pipeline: nothing is bound, so a dispatch would be invalid.
+            if (!pipeline->IsValid()) {
+                return;
+            }
             cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
         });
         return;
@@ -901,7 +911,12 @@ void RasterizerVulkan::DispatchCompute() {
     };
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, READ_BARRIER); });
-    scheduler.Record([dim](vk::CommandBuffer cmdbuf) { cmdbuf.Dispatch(dim[0], dim[1], dim[2]); });
+    scheduler.Record([pipeline, dim](vk::CommandBuffer cmdbuf) {
+        if (!pipeline->IsValid()) {
+            return;
+        }
+        cmdbuf.Dispatch(dim[0], dim[1], dim[2]);
+    });
 
     // Log compute dispatch
     if (GPU::Logging::IsActive() &&
@@ -1006,8 +1021,10 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
     if (addr == 0 || size == 0) {
         return;
     }
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    // Bump after the caches recorded the write, so a draw that snapshots the new epoch saw it.
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
     if (True(which & VideoCommon::CacheType::TextureCache)) {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.WriteMemory(addr, size);
@@ -1025,8 +1042,9 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
 }
 
 void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
     {
         std::scoped_lock lock{texture_cache.mutex};
         for (const auto& [addr, size] : sequences) {
@@ -1049,8 +1067,9 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
 
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     DEBUG_ASSERT(addr != 0 || size != 0);
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
     {
         std::scoped_lock lock{buffer_cache.mutex};
         if (buffer_cache.OnCPUWrite(addr, size)) {
@@ -1069,8 +1088,9 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
     if (addr == 0 || size == 0) {
         return;
     }
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
 
     {
         std::scoped_lock lock{texture_cache.mutex};
@@ -1088,8 +1108,9 @@ void RasterizerVulkan::InvalidateGPUCache() {
 }
 
 void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.UnmapMemory(addr, size);
@@ -1102,8 +1123,9 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.UnmapGPUMemory(as_id, addr, size);
@@ -1236,8 +1258,9 @@ Tegra::Engines::AccelerateDMAInterface& RasterizerVulkan::AccessAccelerateDMA() 
 
 void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                                 std::span<const u8> memory) {
-    ++invalidation_epoch;
-    cached_pipeline = nullptr;
+    SCOPE_EXIT {
+        invalidation_epoch.fetch_add(1, std::memory_order_release);
+    };
     auto cpu_addr = gpu_memory->GpuToCpuAddress(address);
     if (!cpu_addr) [[unlikely]] {
         gpu_memory->WriteBlock(address, memory.data(), copy_size);
@@ -1818,7 +1841,10 @@ void RasterizerVulkan::UpdateDepthBoundsTestEnable(Tegra::Engines::Maxwell3D::Re
     }
     bool enabled = regs.depth_bounds_enable;
     if (enabled && !device.IsDepthBoundsSupported()) {
-        LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+        static std::once_flag warn_depth_bounds;
+        std::call_once(warn_depth_bounds, [] {
+            LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+        });
         enabled = false;
     }
     scheduler.Record([enable = enabled](vk::CommandBuffer cmdbuf) {

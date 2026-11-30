@@ -315,28 +315,36 @@ GraphicsPipeline::GraphicsPipeline(
     fragment_has_color0_output = stage_infos[NUM_STAGES - 1].stores_frag_color[0];
     auto func{[this, shader_notify, &render_pass_cache, &descriptor_pool, pipeline_statistics,
               worker_thread] {
-        DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos)};
-        uses_push_descriptor = builder.CanUsePushDescriptor();
-        descriptor_set_layout = builder.CreateDescriptorSetLayout(uses_push_descriptor);
+        // An escaping vk::Exception on the worker thread would std::terminate; a failed build
+        // leaves pipeline null and Configure skips its draws instead.
+        try {
+            DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos)};
+            uses_push_descriptor = builder.CanUsePushDescriptor();
+            descriptor_set_layout = builder.CreateDescriptorSetLayout(uses_push_descriptor);
 
-        if (!uses_push_descriptor) {
-            descriptor_allocator = descriptor_pool.Allocator(device, scheduler, *descriptor_set_layout, stage_infos);
-        }
+            if (!uses_push_descriptor) {
+                descriptor_allocator = descriptor_pool.Allocator(device, scheduler, *descriptor_set_layout, stage_infos);
+            }
 
-        const VkDescriptorSetLayout set_layout{*descriptor_set_layout};
-        pipeline_layout = builder.CreatePipelineLayout(set_layout);
-        descriptor_update_template =
-            builder.CreateTemplate(set_layout, *pipeline_layout, uses_push_descriptor);
+            const VkDescriptorSetLayout set_layout{*descriptor_set_layout};
+            pipeline_layout = builder.CreatePipelineLayout(set_layout);
+            descriptor_update_template =
+                builder.CreateTemplate(set_layout, *pipeline_layout, uses_push_descriptor);
 
-        const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state))};
-        Validate();
-        std::shared_lock<std::shared_mutex> guard;
-        if (cache_lock) {
-            guard = std::shared_lock<std::shared_mutex>{*cache_lock};
-        }
-        MakePipeline(render_pass);
-        if (pipeline_statistics) {
-            pipeline_statistics->Collect(device, *pipeline);
+            const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state))};
+            Validate();
+            std::shared_lock<std::shared_mutex> guard;
+            if (cache_lock) {
+                guard = std::shared_lock<std::shared_mutex>{*cache_lock};
+            }
+            MakePipeline(render_pass);
+            if (pipeline_statistics && pipeline) {
+                pipeline_statistics->Collect(device, *pipeline);
+            }
+        } catch (const vk::Exception& exception) {
+            LOG_ERROR(Render_Vulkan, "Failed to build graphics pipeline {:016X}: {}", key.Hash(),
+                      exception.what());
+            pipeline.reset();
         }
 
         std::scoped_lock lock{build_mutex};
@@ -345,7 +353,7 @@ GraphicsPipeline::GraphicsPipeline(
         if (shader_notify) {
             shader_notify->MarkShaderComplete();
         }
-        if (gpl_active && worker_thread) {
+        if (gpl_active && worker_thread && pipeline) {
             worker_thread->QueueWorkLow([this] { LinkOptimized(); });
         }
     }};
@@ -410,14 +418,16 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                     const u32 second_offset{desc.secondary_cbuf_offset + index_offset};
                     const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].address +
                                                  second_offset};
-                    const u32 lhs_raw{gpu_memory->Read<u32>(addr) << desc.shift_left};
-                    const u32 rhs_raw{gpu_memory->Read<u32>(separate_addr)
-                                      << desc.secondary_shift_left};
+                    const u32 lhs_word{gpu_memory->Read<u32>(addr)};
+                    const u32 rhs_word{gpu_memory->Read<u32>(separate_addr)};
+                    const u32 lhs_raw{lhs_word << desc.shift_left};
+                    const u32 rhs_raw{rhs_word << desc.secondary_shift_left};
                     const u32 raw{lhs_raw | rhs_raw};
+                    // Store the unshifted words: DescriptorHandlesUnchanged compares raw reads.
                     descriptor_handle_addresses.push_back(addr);
-                    descriptor_handle_values.push_back(lhs_raw);
+                    descriptor_handle_values.push_back(lhs_word);
                     descriptor_handle_addresses.push_back(separate_addr);
-                    descriptor_handle_values.push_back(rhs_raw);
+                    descriptor_handle_values.push_back(rhs_word);
                     return TexturePair(raw, via_header_index);
                 }
             }
@@ -593,6 +603,11 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                                  Settings::values.renderer_feedback_loop_layout.GetValue();
     uses_general_render_pass = feedback_loop && !feedback_layout;
     uses_feedback_render_pass = feedback_layout;
+    WaitForBuild();
+    if (!pipeline) {
+        // The driver rejected this pipeline (or returned no handle): skip the draw.
+        return false;
+    }
     ConfigureDraw(rescaling, render_area);
 
     return true;

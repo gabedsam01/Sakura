@@ -11,7 +11,8 @@ namespace Shader::Backend::SPIRV {
 namespace {
 Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
     const auto flags{inst->Flags<IR::FpControl>()};
-    if (flags.no_contraction && !ctx.profile.mali_fast_math) {
+    // Fast math only in fragment shaders: position math must contract identically across passes.
+    if (flags.no_contraction && !(ctx.profile.mali_fast_math && ctx.stage == Stage::Fragment)) {
         // mali_fast_math: NoContraction forbids the Mali compiler from fusing FMUL+FADD into
         // FMA and from reassociating/narrowing intermediate math. The guest flag still governs
         // semantics on other drivers, and the FP32 signed-zero/inf/nan guarantee is dropped

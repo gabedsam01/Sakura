@@ -50,6 +50,12 @@ public:
     void Configure(Tegra::Engines::KeplerCompute& kepler_compute, Tegra::MemoryManager& gpu_memory,
                    Scheduler& scheduler, BufferCache& buffer_cache, TextureCache& texture_cache);
 
+    /// False when the driver rejected the pipeline. Only meaningful once the build finished,
+    /// i.e. inside a command recorded after Configure (which waits for the build).
+    [[nodiscard]] bool IsValid() const noexcept {
+        return static_cast<bool>(pipeline);
+    }
+
 private:
     const Device& device;
     vk::PipelineCache& pipeline_cache;

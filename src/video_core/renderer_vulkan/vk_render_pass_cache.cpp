@@ -177,12 +177,15 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
                         : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    // VERTEX_SHADER / DRAW_INDIRECT are intentionally NOT in the exit scope: a render-pass exit
-    // must not serialize pass N+1's vertex/geometry work behind pass N's fragment shading (Mali
-    // pipeline bubble). Pass N only publishes attachment writes; any consumer reading an attachment
-    // in a later pass's vertex shader needs an explicit image barrier, which is emitted separately.
+    // DRAW_INDIRECT / VERTEX_INPUT stay out of the exit scope. The pre-rasterization shader stages
+    // must stay in: no separate image barrier orders a later vertex/tessellation/geometry shader
+    // sampling this pass's attachments, so this dependency is the only thing that makes it safe.
     const VkPipelineStageFlags exit_dst_stage =
-        narrow_barriers ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+        narrow_barriers ? (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+                           VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)

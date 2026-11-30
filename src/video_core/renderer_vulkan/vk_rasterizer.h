@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 
 #include <boost/container/static_vector.hpp>
 
@@ -269,7 +270,8 @@ private:
         u64 cached_renderpass_serial{};
 
         /// Bumped whenever guest memory that bound descriptors point into may have changed.
-        u64 invalidation_epoch{};
+        /// Atomic: guest CPU threads bump it (OnCPUWrite) while the GPU thread reads it.
+        std::atomic<u64> invalidation_epoch{};
 };
 
 } // namespace Vulkan
