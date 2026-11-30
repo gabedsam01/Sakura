@@ -1104,9 +1104,9 @@ bool Device::GetSuitability(bool requires_swapchain) {
                  VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     }
 
-    // TEMP-DEBUG: Eden's "Restore conditional rendering workaround for Adreno, Mali and Turnip"
-    // (b027dc42ce) disables host conditional rendering on Mali drivers because the extension
-    // misbehaves there. Disable it on Mali so guest gated draws fall back to the emulated path.
+    // Mali workaround, from Eden's "Restore conditional rendering workaround for Adreno, Mali and
+    // Turnip" (b027dc42ce): host conditional rendering misbehaves on Mali drivers, so disable it
+    // there and let guest gated draws fall back to the emulated path.
     if (extensions.conditional_rendering &&
         (properties.driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ||
          properties.properties.vendorID == 0x13B5) &&
@@ -1114,7 +1114,7 @@ bool Device::GetSuitability(bool requires_swapchain) {
         loaded_extensions.erase(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
         extensions.conditional_rendering = false;
         LOG_WARNING(Render_Vulkan,
-                    "TEMP-DEBUG: disabling VK_EXT_conditional_rendering on Mali (known-broken "
+                    "Mali workaround: disabling VK_EXT_conditional_rendering (known-broken "
                     "driver behavior; Eden workaround b027dc42ce)");
     }
 
@@ -1205,7 +1205,7 @@ bool Device::GetSuitability(bool requires_swapchain) {
     // Base Vulkan 1.0 features are always valid regardless of instance version.
     features.features = features2.features;
 
-    // TEMPORARY DEBUG (black models on Mali): dump the caps the black-model hypotheses hinge on.
+    // Logged once per device: caps that Mali rendering issues (black models) are diagnosed against.
     LOG_INFO(Render_Vulkan,
              "CAPS nullDescriptor={} maxPerStageDescriptorSampledImages={} "
              "maxPerStageResources={} maxColorAttachments={}",

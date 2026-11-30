@@ -644,49 +644,64 @@ std::optional<Shader::ReplaceConstant> FileEnvironment::GetReplaceConstBuffer(u3
 }
 
 namespace {
+// Cuts a torn tail entry off the cache; deletes the file only when nothing before it is usable.
+void TruncatePipelineCache(const std::filesystem::path& filename, std::streamoff last_good) {
+    std::error_code ec;
+    if (last_good > 0) {
+        std::filesystem::resize_file(filename, static_cast<std::uintmax_t>(last_good), ec);
+    }
+    if (last_good <= 0 || ec) {
+        if (!Common::FS::RemoveFile(filename)) {
+            LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
+                      Common::FS::PathToUTF8String(filename));
+        }
+    }
+}
+
 template <typename Env>
 void SerializePipelineImpl(std::span<const char> key, std::span<const Env* const> envs,
                            const std::filesystem::path& filename, u32 cache_version,
-                           std::span<const u8> extra_data) try {
+                           std::span<const u8> extra_data) {
     std::ofstream file(filename, std::ios::binary | std::ios::ate | std::ios::app);
-    file.exceptions(std::ifstream::failbit);
     if (!file.is_open()) {
         LOG_ERROR(Common_Filesystem, "Failed to open pipeline cache file {}",
                   Common::FS::PathToUTF8String(filename));
         return;
     }
-    if (file.tellp() == 0) {
-        // Write header
-        file.write(MAGIC_NUMBER.data(), MAGIC_NUMBER.size())
-            .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
-    }
-    if (!std::ranges::all_of(envs, [](const Env* env) { return env->CanBeSerialized(); })) {
-        return;
-    }
-    const u32 num_envs{static_cast<u32>(envs.size())};
-    file.write(reinterpret_cast<const char*>(&num_envs), sizeof(num_envs));
-    for (const Env* const env : envs) {
-        env->Serialize(file);
-    }
-    file.write(key.data(), key.size_bytes());
-    if (!extra_data.empty()) {
-        const u32 extra_size{static_cast<u32>(extra_data.size())};
-        u64 checksum{1469598103934665603ULL};
-        for (const u8 byte : extra_data) {
-            checksum = (checksum ^ byte) * 1099511628211ULL;
+    const std::streamoff last_good{file.tellp()};
+    try {
+        file.exceptions(std::ifstream::failbit);
+        if (file.tellp() == 0) {
+            // Write header
+            file.write(MAGIC_NUMBER.data(), MAGIC_NUMBER.size())
+                .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
         }
-        file.write(reinterpret_cast<const char*>(&PIPELINE_EXTRA_DATA_MAGIC),
-                   sizeof(PIPELINE_EXTRA_DATA_MAGIC))
-            .write(reinterpret_cast<const char*>(&extra_size), sizeof(extra_size))
-            .write(reinterpret_cast<const char*>(&checksum), sizeof(checksum))
-            .write(reinterpret_cast<const char*>(extra_data.data()), extra_size);
-    }
-
-} catch (const std::ios_base::failure& e) {
-    LOG_ERROR(Common_Filesystem, "{}", e.what());
-    if (!Common::FS::RemoveFile(filename)) {
-        LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
-                  Common::FS::PathToUTF8String(filename));
+        if (!std::ranges::all_of(envs, [](const Env* env) { return env->CanBeSerialized(); })) {
+            return;
+        }
+        const u32 num_envs{static_cast<u32>(envs.size())};
+        file.write(reinterpret_cast<const char*>(&num_envs), sizeof(num_envs));
+        for (const Env* const env : envs) {
+            env->Serialize(file);
+        }
+        file.write(key.data(), key.size_bytes());
+        if (!extra_data.empty()) {
+            const u32 extra_size{static_cast<u32>(extra_data.size())};
+            u64 checksum{1469598103934665603ULL};
+            for (const u8 byte : extra_data) {
+                checksum = (checksum ^ byte) * 1099511628211ULL;
+            }
+            file.write(reinterpret_cast<const char*>(&PIPELINE_EXTRA_DATA_MAGIC),
+                       sizeof(PIPELINE_EXTRA_DATA_MAGIC))
+                .write(reinterpret_cast<const char*>(&extra_size), sizeof(extra_size))
+                .write(reinterpret_cast<const char*>(&checksum), sizeof(checksum))
+                .write(reinterpret_cast<const char*>(extra_data.data()), extra_size);
+        }
+    } catch (const std::ios_base::failure& e) {
+        LOG_ERROR(Common_Filesystem, "{}", e.what());
+        file.exceptions(std::ios::goodbit);
+        file.close();
+        TruncatePipelineCache(filename, last_good);
     }
 }
 } // Anonymous namespace
@@ -735,21 +750,31 @@ void LoadPipelines(
         }
         return;
     }
-    while (file.tellg() != end) {
-        if (stop_loading.stop_requested()) {
-            return;
+    std::streamoff last_good{file.tellg()};
+    try {
+        while (file.tellg() != end) {
+            if (stop_loading.stop_requested()) {
+                return;
+            }
+            last_good = file.tellg();
+            u32 num_envs{};
+            file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
+            std::vector<FileEnvironment> envs(num_envs);
+            for (FileEnvironment& env : envs) {
+                env.Deserialize(file);
+            }
+            if (envs.front().ShaderStage() == Shader::Stage::Compute) {
+                load_compute(file, std::move(envs.front()));
+            } else {
+                load_graphics(file, std::move(envs));
+            }
         }
-        u32 num_envs{};
-        file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
-        std::vector<FileEnvironment> envs(num_envs);
-        for (FileEnvironment& env : envs) {
-            env.Deserialize(file);
-        }
-        if (envs.front().ShaderStage() == Shader::Stage::Compute) {
-            load_compute(file, std::move(envs.front()));
-        } else {
-            load_graphics(file, std::move(envs));
-        }
+    } catch (const std::ios_base::failure& e) {
+        // A process kill mid-append leaves a torn last entry; keep every entry before it.
+        LOG_ERROR(Common_Filesystem, "{}", e.what());
+        file.exceptions(std::ios::goodbit);
+        file.close();
+        TruncatePipelineCache(filename, last_good);
     }
 
 } catch (const std::ios_base::failure& e) {

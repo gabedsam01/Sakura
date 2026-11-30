@@ -113,7 +113,7 @@ public:
                            TextureCache& texture_cache, VideoCore::ShaderNotify& shader_notify_);
     ~PipelineCache();
 
-    [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline();
+    [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline(bool is_indexed = true);
 
     [[nodiscard]] ComputePipeline* CurrentComputePipeline();
 
@@ -182,6 +182,8 @@ private:
     // Per-game "Build all shaders before launch" toggle (precompile_all.once marker):
     // warmup always runs and in-game pipeline compilation is synchronous (no popups).
     bool precompile_all{};
+    /// Kind of the draw being resolved; selects which draw count the async tiny-draw check reads.
+    bool current_draw_indexed{true};
     std::unique_ptr<PipelineStatistics> runtime_statistics;
 
     GraphicsPipelineCacheKey graphics_key{};

@@ -718,8 +718,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     };
     profile.relax_fp32_precision = Settings::values.renderer_relaxed_precision.GetValue();
     profile.collect_debug_info = Settings::values.renderer_debug.GetValue();
-    LOG_INFO(Render_Vulkan, "TEMP-DEBUG shadow_compare_bypass={} (profile built once)",
-             Settings::values.shadow_compare_bypass.GetValue());
+    LOG_INFO(Render_Vulkan, "Shadow compare: bypass={} manual_flip={} (effective profile)",
+             profile.shadow_compare_bypass, profile.shadow_compare_manual_flip);
 
     const std::string_view model_name{device.GetModelName()};
     // The salt must change whenever the serialized reflection layout changes, otherwise a cache
@@ -757,10 +757,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                          // Shadow-compare handling changes the emitted SPIR-V (manual dref
                          // compare vs hardware compare-op samplers); keep stale cached shaders
                          // from being paired with compare-disabled sampler bindings.
-                         (static_cast<u64>(Settings::values.shadow_compare_bypass.GetValue())
-                          << 3) ^
-                         (static_cast<u64>(Settings::values.shadow_compare_manual_flip.GetValue())
-                          << 4) ^
+                         // Effective values: NeedsManualShadowCompare() forces them on bad drivers.
+                         (static_cast<u64>(profile.shadow_compare_bypass) << 3) ^
+                         (static_cast<u64>(profile.shadow_compare_manual_flip) << 4) ^
                          // Mali fast-math and non-uniform gating change the emitted SPIR-V
                          // (float-control execution modes, NoContraction decorations and
                          // descriptor-indexing capabilities); keep stale cached shaders out.
@@ -768,6 +767,20 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                          (static_cast<u64>(profile.gate_nonuniform_capabilities) << 6))
                             << 32 ^
                         static_cast<u64>(Shader::Serialize::InfoSerializationVersion);
+    // Settings read directly by the recompiler and baked into SPIR-V (rescale immediates, vendor
+    // workaround pass, bloom fix, loop safety checks): a cache written at 1x must not load at 2x.
+    const auto& res_info{Settings::values.resolution_info};
+    const std::array<u32, 7> codegen_inputs{
+        static_cast<u32>(res_info.active),
+        res_info.up_scale,
+        res_info.down_shift,
+        static_cast<u32>(Settings::values.rescale_hack.GetValue()),
+        static_cast<u32>(Settings::values.no_well.GetValue()),
+        static_cast<u32>(Settings::values.fix_bloom_effects.GetValue()),
+        static_cast<u32>(Settings::values.disable_shader_loop_safety_checks.GetValue()),
+    };
+    shader_cache_salt ^= Common::CityHash64(reinterpret_cast<const char*>(codegen_inputs.data()),
+                                            sizeof(codegen_inputs));
 
     host_info = Shader::HostTranslateInfo{
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
@@ -879,6 +892,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
 }
 
 PipelineCache::~PipelineCache() {
+    // Drain queued vulkan.bin appends and checkpoints before the final serialize touches the
+    // same files.
+    serialization_thread.WaitForRequests();
     runtime_statistics->ReportCache();
     if (!use_vulkan_pipeline_cache && !force_gpu_recompile) {
         return;
@@ -893,7 +909,8 @@ PipelineCache::~PipelineCache() {
     }
 }
 
-GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline() {
+GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool is_indexed) {
+    current_draw_indexed = is_indexed;
 
     if (!RefreshStages(graphics_key.unique_hashes)) {
         current_pipeline = nullptr;
@@ -1054,8 +1071,14 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         // game is reused by the next game without recompiling. The salt keeps blobs from different
         // drivers (for example a switched custom GPU driver) in separate files, because Vulkan
         // only permits reusing pipeline cache data on the device/driver that produced it.
+        // Device/driver only: shader_cache_salt also hashes settings, and every toggle of those
+        // would orphan the shared file.
+        const std::string_view model_name{device.GetModelName()};
+        const u64 driver_cache_salt{Common::CityHash64(model_name.data(), model_name.size()) ^
+                                    (static_cast<u64>(device.GetDriverVersion()) << 32) ^
+                                    static_cast<u64>(device.ApiVersion())};
         global_vulkan_pipeline_cache_filename =
-            shader_dir / fmt::format("vulkan_pipelines_global_{:016x}.bin", shader_cache_salt);
+            shader_dir / fmt::format("vulkan_pipelines_global_{:016x}.bin", driver_cache_salt);
         if (force_gpu_recompile) {
             // Rebuild this title's driver pipelines from its saved guest SPIR-V, bypassing both
             // driver caches for this pass. Keep the shared cache intact for all other titles.
@@ -1073,7 +1096,12 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             const vk::PipelineCache title_pipeline_cache{
                 LoadVulkanPipelineCache(vulkan_pipeline_cache_filename, CACHE_VERSION)};
             if (title_pipeline_cache) {
-                vulkan_pipeline_cache.MergeFrom(title_pipeline_cache);
+                try {
+                    vulkan_pipeline_cache.MergeFrom(title_pipeline_cache);
+                } catch (const vk::Exception& e) {
+                    // The device-wide cache alone is still valid; only the title's extras are lost.
+                    LOG_ERROR(Render_Vulkan, "Failed to merge title pipeline cache: {}", e.what());
+                }
             }
         }
     }
@@ -1305,12 +1333,15 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             // The guest shader cache is the source of truth for the next boot. Commit the
             // retranslated SPIR-V before clearing the request; otherwise the next boot would load
             // the previous payload and the rebuild would only have affected one session.
-            bool rebuild_committed{state.built == state.total && state.failed == 0 &&
-                                   !state.rebuild_write_failed && !stop_loading.stop_requested()};
+            // Failed entries keep their previous payload in the rebuilt file, so they do not block
+            // the commit; otherwise one always-failing pipeline would force a rebuild every boot.
+            bool rebuild_committed{state.built == state.total && !state.rebuild_write_failed &&
+                                   !stop_loading.stop_requested()};
             if (state.failed != 0) {
-                LOG_ERROR(Render_Vulkan,
-                          "[ShaderWarmup] Keeping the rebuild request: {} of {} pipelines failed",
-                          state.failed, state.total);
+                LOG_WARNING(Render_Vulkan,
+                            "[ShaderWarmup] {} of {} pipelines failed to rebuild; kept their "
+                            "previous cache entries",
+                            state.failed, state.total);
             }
             if (rebuild_committed && state.total != 0) {
                 if (!Common::FS::Exists(rebuilt_guest_cache_filename)) {
@@ -1410,7 +1441,10 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) const
     // Usually these shaders are only used once for building textures so we can assume they
     // can't be built async
     const auto& draw_state = maxwell3d->draw_manager.draw_state;
-    if (draw_state.index_buffer.count <= 6 || draw_state.vertex_buffer.count <= 6) {
+    // Only the count of the current draw kind is fresh; the other is stale from older draws.
+    const u32 draw_count{current_draw_indexed ? draw_state.index_buffer.count
+                                              : draw_state.vertex_buffer.count};
+    if (draw_count <= 6) {
         return pipeline;
     }
     runtime_statistics->RecordDroppedDraw();
@@ -1425,7 +1459,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         out_cache_payload->clear();
     }
     auto hash = key.Hash();
-    LOG_INFO(Render_Vulkan, "0x{:016x}", hash);
+    LOG_DEBUG(Render_Vulkan, "0x{:016x}", hash);
     size_t env_index{0};
     std::array<Shader::IR::Program, Maxwell::MaxShaderProgram> programs;
     const bool uses_vertex_a{key.unique_hashes[0] != 0};
@@ -1541,9 +1575,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             const std::string name{fmt::format("Shader {:016x}", key.unique_hashes[index])};
             modules[stage_index].SetObjectNameEXT(name.c_str());
         }
-        if (index == static_cast<u32>(Maxwell::ShaderType::Pixel)) {
-            // TEMPORARY DEBUG: varyings consistency between the real previous stage and the
-            // fragment loads. Missing stores read as (0,0,0,1) -> black shaded geometry.
+        if (should_log && index == static_cast<u32>(Maxwell::ShaderType::Pixel)) {
+            // Debug (GPU logging only): varyings consistency between the real previous stage and
+            // the fragment loads. Missing stores read as (0,0,0,1) -> black shaded geometry.
             const auto generics_bits = [](const Shader::VaryingState& v) {
                 u32 bits = 0;
                 for (size_t g = 0; g < Shader::IR::NUM_GENERICS; ++g) {
@@ -1706,7 +1740,9 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 
     main_pools.ReleaseContents();
     std::vector<u8> cache_payload;
-    auto pipeline{CreateComputePipeline(main_pools, key, env, nullptr, true, &cache_payload)};
+    // Build inline: Configure waits on the build right away, so queueing it to the low-priority
+    // (and possibly busy) worker pool only adds latency.
+    auto pipeline{CreateComputePipeline(main_pools, key, env, nullptr, false, &cache_payload)};
     cache_dirty.fetch_add(1, std::memory_order_relaxed);
     RequestCheckpoint();
     if (!pipeline || pipeline_cache_filename.empty()) {
@@ -1733,7 +1769,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         return nullptr;
     }
 
-    LOG_INFO(Render_Vulkan, "0x{:016x}", hash);
+    LOG_DEBUG(Render_Vulkan, "0x{:016x}", hash);
 
     Shader::Maxwell::Flow::CFG cfg{env, pools.flow_block, env.StartAddress()};
 
