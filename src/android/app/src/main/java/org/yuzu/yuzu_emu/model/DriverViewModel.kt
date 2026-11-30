@@ -215,7 +215,7 @@ class DriverViewModel : ViewModel() {
 
     private fun driverNameForPath(path: String): String =
         driverData.firstOrNull { it.first == path }?.second?.name
-            ?: File(path).nameWithoutPath
+            ?: File(path).nameWithoutExtension
 
     /**
      * Drops the per-game driver override and keeps the header in sync with the global driver.
