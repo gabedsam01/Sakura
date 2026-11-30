@@ -6,7 +6,12 @@
 #include <mutex>
 #include "common/drs_policy.h"
 #if defined(__ANDROID__)
+#include <chrono>
+#include <cmath>
+#include <ctime>
+#include <limits>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <android/api-level.h>
 #endif
 
@@ -61,8 +66,8 @@ bool Adpf::Init(const int32_t* tids, size_t n, int64_t tgt) {
     }
     using GetMgrFn    = void* (*)();
     using CreateFn    = void* (*)(void*, const int32_t*, size_t, int64_t);
-    using SetThrFn    = void  (*)(void*, const int32_t*, size_t);
-    using ReportFn    = void  (*)(void*, int64_t);
+    using SetThrFn    = int   (*)(void*, const int32_t*, size_t);
+    using ReportFn    = int   (*)(void*, int64_t);
     using CloseFn     = void  (*)(void*);
 
     auto fn_get    = reinterpret_cast<GetMgrFn>(dlsym(lib, "APerformanceHint_getManager"));
@@ -124,11 +129,62 @@ static std::atomic<size_t> g_ntids{0};
 // big.LITTLE core just burns a sibling's time with no backoff.
 static std::mutex g_tid_mutex;
 static Adpf g_adpf;
+// Set when Init fails so dlsym/createSession are not retried on every present; AdpfPurge clears it.
+static bool g_init_failed{false};
+static constexpr int64_t kGuestFrameDefaultNs = 16'666'667;
+static std::atomic<int64_t> g_guest_frame_ns{kGuestFrameDefaultNs};
+
+#if defined(__ANDROID__)
+static clockid_t g_clocks[MAX_TIDS]{};
+static bool g_clock_ok[MAX_TIDS]{};
+static int64_t g_cpu_prev[MAX_TIDS]{};
+
+static bool ReadCpuNs(clockid_t clock, int64_t& out) {
+    timespec ts{};
+    if (clock_gettime(clock, &ts) != 0) {
+        return false;
+    }
+    out = static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
+    return true;
+}
+
+// CPU time the busiest registered thread consumed since the previous tick.
+static int64_t BusiestThreadCpuNs() {
+    int64_t busiest = 0;
+    const size_t n = g_ntids.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) {
+        int64_t now = 0;
+        if (!g_clock_ok[i] || !ReadCpuNs(g_clocks[i], now)) {
+            g_clock_ok[i] = false; // thread exited: its clock is gone
+            continue;
+        }
+        busiest = std::max(busiest, now - g_cpu_prev[i]);
+        g_cpu_prev[i] = now;
+    }
+    return busiest;
+}
+#endif
+
+void AdpfSetGuestFrameNs(int64_t ns) noexcept {
+    if (ns > 0) {
+        g_guest_frame_ns.store(ns, std::memory_order_relaxed);
+    }
+}
+
+int64_t AdpfGuestFrameNs() noexcept {
+    return g_guest_frame_ns.load(std::memory_order_relaxed);
+}
 
 void AdpfRegisterThread(int32_t tid) {
     if (tid <= 0) {
         return;
     }
+#if defined(__ANDROID__)
+    clockid_t clock{};
+    int64_t cpu_now = 0;
+    const bool clock_ok =
+        pthread_getcpuclockid(pthread_self(), &clock) == 0 && ReadCpuNs(clock, cpu_now);
+#endif
     std::lock_guard lock{g_tid_mutex};
     size_t cur = g_ntids.load(std::memory_order_relaxed);
     for (size_t i = 0; i < cur; ++i) {
@@ -138,6 +194,11 @@ void AdpfRegisterThread(int32_t tid) {
     }
     if (cur < MAX_TIDS) {
         g_tids[cur] = tid;
+#if defined(__ANDROID__)
+        g_clocks[cur] = clock;
+        g_clock_ok[cur] = clock_ok;
+        g_cpu_prev[cur] = cpu_now;
+#endif
         cur++;
         g_ntids.store(cur, std::memory_order_relaxed);
     }
@@ -154,16 +215,26 @@ void AdpfReset() {
 void AdpfPurge() {
     std::lock_guard lock{g_tid_mutex};
     g_adpf.Reset();
+    g_init_failed = false;
+    g_guest_frame_ns.store(kGuestFrameDefaultNs, std::memory_order_relaxed);
     g_ntids.store(0, std::memory_order_relaxed);
     for (auto& t : g_tids) { t = 0; }
 }
 
-void AdpfFrameTick(int64_t act_ns, int64_t tgt_ns) {
+void AdpfFrameTick(int64_t wall_ns, int64_t tgt_ns) {
     std::lock_guard lock{g_tid_mutex};
-    if (!g_adpf.Active()) {
+#if defined(__ANDROID__)
+    const int64_t act_ns = std::min(BusiestThreadCpuNs(), wall_ns);
+#else
+    const int64_t act_ns = wall_ns;
+#endif
+    if (act_ns <= 0) {
+        return;
+    }
+    if (!g_adpf.Active() && !g_init_failed) {
         size_t n = g_ntids.load(std::memory_order_relaxed);
         if (n > 0) {
-            g_adpf.Init(g_tids, std::min(n, MAX_TIDS), tgt_ns);
+            g_init_failed = !g_adpf.Init(g_tids, std::min(n, MAX_TIDS), tgt_ns);
         }
     }
     if (g_adpf.Active()) {
@@ -201,7 +272,22 @@ float ThermalHeadroom() noexcept {
     if (!thermal_mgr || !fn_headroom) {
         return kThermalHeadroomUnavailable;
     }
-    return fn_headroom(thermal_mgr, /*forecast_seconds*/ 1);
+    // The platform returns NaN when polled faster than about once per second: poll at 1 Hz and
+    // hand out the last real value in between.
+    static std::atomic<int64_t> last_poll_ns{std::numeric_limits<int64_t>::min()};
+    static std::atomic<float> cached{kThermalHeadroomUnavailable};
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    int64_t last = last_poll_ns.load(std::memory_order_relaxed);
+    if ((last == std::numeric_limits<int64_t>::min() || now - last >= 1'000'000'000LL) &&
+        last_poll_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+        const float headroom = fn_headroom(thermal_mgr, /*forecast_seconds*/ 1);
+        if (!std::isnan(headroom)) {
+            cached.store(headroom, std::memory_order_relaxed);
+        }
+    }
+    return cached.load(std::memory_order_relaxed);
 }
 #else
 float ThermalHeadroom() noexcept {

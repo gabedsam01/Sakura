@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
+#include "common/adpf.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -109,6 +112,8 @@ s64 Conductor::GetNextTicks() const {
         // Run at intended presentation rate during video playback.
         speed_scale = 1.f;
     }
+
+    Common::AdpfSetGuestFrameNs(16'666'667LL * std::max<s32>(m_swap_interval, 1));
 
     const f32 effective_fps = 60.f / static_cast<f32>(m_swap_interval);
     return static_cast<s64>(speed_scale * (1000000000.f / effective_fps));

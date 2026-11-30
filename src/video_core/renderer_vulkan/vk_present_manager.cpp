@@ -113,25 +113,28 @@ VkFilter GetPresentBlitFilter(const vk::PhysicalDevice& physical_device, VkForma
     };
 }
 
+} // Anonymous namespace
+
 // ADPF compares the measured frame duration against a target budget. Reporting a fixed 16.67 ms
 // while the user asked for a 30/90/120 FPS cap makes every correctly paced frame look like an
 // overrun, which drives the platform's clock/thermal governor the wrong way.
-[[nodiscard]] int64_t FramePacingTargetNs() {
+// The guest's own swap interval bounds it: a cap above the guest rate cannot be reached.
+int64_t FramePacingTargetNs() {
+    const int64_t guest_ns = Common::AdpfGuestFrameNs();
     switch (Settings::values.frame_pacing_mode.GetValue()) {
     case Settings::FramePacingMode::Target_30:
-        return 33'333'333;
-    case Settings::FramePacingMode::Target_90:
-        return 11'111'111;
-    case Settings::FramePacingMode::Target_120:
-        return 8'333'333;
+        return std::max<int64_t>(33'333'333, guest_ns);
     case Settings::FramePacingMode::Target_60:
+        return std::max<int64_t>(16'666'666, guest_ns);
+    case Settings::FramePacingMode::Target_90:
+        return std::max<int64_t>(11'111'111, guest_ns);
+    case Settings::FramePacingMode::Target_120:
+        return std::max<int64_t>(8'333'333, guest_ns);
     case Settings::FramePacingMode::Target_Auto:
     default:
-        return 16'666'666;
+        return guest_ns;
     }
 }
-
-} // Anonymous namespace
 
 PresentManager::PresentManager(const vk::Instance& instance_,
                                Core::Frontend::EmuWindow& render_window_, const Device& device_,
@@ -476,12 +479,7 @@ void PresentManager::PresentDirect(Frame* frame) {
     // entire presentation path.
     try {
         swapchain.Present(*frame->render_ready, frame->swapchain_image_index);
-        static auto prev_t = std::chrono::steady_clock::now();
-        auto cur_t = std::chrono::steady_clock::now();
-        int64_t dt = std::chrono::duration_cast<std::chrono::nanoseconds>(cur_t - prev_t).count();
-        prev_t = cur_t;
-        last_present_ns.store(dt, std::memory_order_relaxed);
-        Common::AdpfFrameTick(dt, FramePacingTargetNs());
+        TickPresentClock();
     } catch (const vk::Exception& except) {
         // A lost surface is rebuilt by the render thread on its next frame: surface and swapchain
         // objects belong to that thread, and this frame has nothing left to retry with.
@@ -545,6 +543,7 @@ void PresentManager::PresentThread(std::stop_token token) {
 void PresentManager::RecreateSwapchain(Frame* frame) {
     swapchain.Create(*surface, frame->width, frame->height); // Pass raw pointer
     SetImageCount();
+    last_present_tp = {};
 }
 
 void PresentManager::RecreateSwapchainDirect(u32 width, u32 height) {
@@ -555,6 +554,7 @@ void PresentManager::RecreateSwapchainDirect(u32 width, u32 height) {
     // queue, so the device-wide idle stays to keep the swapchain destruction legal.
     device.GetLogical().WaitIdle();
     Common::AdpfReset();
+    last_present_tp = {};
     frames.clear();
     swapchain.Create(*surface, width, height);
     SetImageCount();
@@ -778,12 +778,19 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     }
 
     swapchain.Present(render_semaphore);
-    static auto prev_t2 = std::chrono::steady_clock::now();
-    auto cur_t2 = std::chrono::steady_clock::now();
-    int64_t dt2 = std::chrono::duration_cast<std::chrono::nanoseconds>(cur_t2 - prev_t2).count();
-    prev_t2 = cur_t2;
-    last_present_ns.store(dt2, std::memory_order_relaxed);
-    Common::AdpfFrameTick(dt2, 16666666LL);
+    TickPresentClock();
+}
+
+void PresentManager::TickPresentClock() {
+    const auto now = std::chrono::steady_clock::now();
+    const auto prev = std::exchange(last_present_tp, now);
+    // No previous present (session start or swapchain rebuild): there is no interval to report.
+    if (prev == std::chrono::steady_clock::time_point{}) {
+        return;
+    }
+    const int64_t dt = std::chrono::duration_cast<std::chrono::nanoseconds>(now - prev).count();
+    last_present_ns.store(dt, std::memory_order_relaxed);
+    Common::AdpfFrameTick(dt, FramePacingTargetNs());
 }
 
 } // namespace Vulkan

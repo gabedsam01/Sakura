@@ -405,6 +405,7 @@ void RendererVulkan::TickDynamicResolution() {
         // No present has been measured yet this session; the policy keeps its current level.
         return;
     }
+    drs_policy.SetTarget(FramePacingTargetNs());
     const int level = drs_policy.Tick(present_ns, Common::ThermalHeadroom());
     const int offset = static_cast<int>(user_setup) - level;
     if (offset != drs_offset) {

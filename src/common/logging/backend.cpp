@@ -246,11 +246,12 @@ public:
         color_console_backend.SetEnabled(enabled);
     }
 
+    bool CanLog(Class log_class, Level log_level) const {
+        return filter.CheckMessage(log_class, log_level);
+    }
+
     void PushEntry(Class log_class, Level log_level, const char* filename, unsigned int line_num,
                    const char* function, std::string&& message) {
-        if (!filter.CheckMessage(log_class, log_level)) {
-            return;
-        }
         message_queue.EmplaceWait(
             CreateEntry(log_class, log_level, filename, line_num, function, std::move(message)));
     }
@@ -365,9 +366,14 @@ void SetColorConsoleBackendEnabled(bool enabled) {
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename,
                        unsigned int line_num, const char* function, fmt::string_view format,
                        const fmt::format_args& args) {
-    if (!initialization_in_progress_suppress_logging) {
-        Impl::Instance().PushEntry(log_class, log_level, filename, line_num, function,
-                                   fmt::vformat(format, args));
+    if (initialization_in_progress_suppress_logging) {
+        return;
     }
+    auto& impl = Impl::Instance();
+    // Filter before formatting: dropped messages (per-SVC debug logs) must not allocate.
+    if (!impl.CanLog(log_class, log_level)) {
+        return;
+    }
+    impl.PushEntry(log_class, log_level, filename, line_num, function, fmt::vformat(format, args));
 }
 } // namespace Common::Log

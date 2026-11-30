@@ -146,7 +146,7 @@ namespace {
 std::size_t ReadCoreCapacity(std::size_t cpu) {
     const std::string base =
         "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
-    for (const char* file : {"cpu_capacity", "cpuinfo_max_freq"}) {
+    for (const char* file : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"}) {
         std::FILE* handle = std::fopen((base + file).c_str(), "r");
         if (handle == nullptr) {
             continue;
@@ -253,12 +253,12 @@ void SetCurrentThreadName(const char* name) {
 #endif
 }
 
-// No CPU affinity pinning. Android's cpuset controller, not this process, owns the top of the
-// mask: on a motorola edge 60 fusion the same process was observed on 0-6 while menuing, 0-7 in
-// game and 0-2 in background, and each migration resets every thread's affinity. Anything set at
-// thread start is therefore transient, and whatever sticks is inherited by threads spawned later,
-// cramming present and shader-compile workers onto the big cores the emulated CPUs need. EAS
-// already ranks cores by cpu_capacity, which is the same signal a pin would use.
+// CPU affinity pinning is opt-in (renderer_core_pinning, via PinCurrentThreadToFastCores). Android's
+// cpuset controller, not this process, owns the top of the mask: on a motorola edge 60 fusion the
+// same process was observed on 0-6 while menuing, 0-7 in game and 0-2 in background, and each
+// migration can drop a thread's affinity, so a pin is best-effort. Threads spawned by a pinned
+// thread inherit its mask, which can crowd present and shader-compile workers onto the big cores
+// the emulated CPUs need. EAS already ranks cores by cpu_capacity, the same signal the pin uses.
 
 
 #ifdef ARCHITECTURE_x86_64

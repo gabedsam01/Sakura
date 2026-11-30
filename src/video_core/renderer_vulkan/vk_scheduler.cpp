@@ -12,11 +12,15 @@
 #include <span>
 #include <thread>
 #include <utility>
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
 
 #include <fmt/format.h>
 
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
+#include "common/adpf.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -475,6 +479,7 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("VulkanWorker");
 #ifdef __ANDROID__
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    Common::AdpfRegisterThread(static_cast<int32_t>(gettid()));
 #endif
 
     const auto TryPopQueue{[this](auto& work) -> bool {

@@ -22,10 +22,10 @@ namespace Common {
 ///   are slow (recover less aggressively to avoid oscillating).
 /// - Short spikes are ignored: the decision looks at an EMA of frame times, so
 ///   a single loading hitch does not drop the resolution.
-/// - Thermal headroom near zero forces a downstep only, once per cooldown: the
-///   GPU is about to throttle and dropping pixels now is cheaper than huge
-///   frame spikes later. Unavailable headroom (reported by callers as a large
-///   negative value) is ignored entirely.
+/// - Thermal headroom at the SEVERE boundary forces a downstep only, once per
+///   cooldown: the GPU is throttling and dropping pixels now is cheaper than
+///   huge frame spikes later. Unavailable headroom (reported by callers as a
+///   large negative value) is ignored entirely.
 
 struct DrsConfig {
     s64 target_frame_ns = 16666666LL;   // nominal frame pace
@@ -50,10 +50,9 @@ constexpr DrsConfig MakeDefaultDrsConfig(int min_level, int max_level) {
 
 /// Feedback value when the platform has no thermal headroom source.
 constexpr float kThermalHeadroomUnavailable = -1000.0f;
-/// Headroom (degrees Celsius of forecast headroom) at or below which the GPU is
-/// considered about to throttle. AThermal_getThermalHeadroom returns values
-/// quantized to 0.1, so this triggers on the first non-zero-low bucket.
-constexpr float kThermalHeadroomLimit = 0.1f;
+/// AThermal_getThermalHeadroom is ~0 when cool and reaches 1.0 at THERMAL_STATUS_SEVERE, where
+/// the platform throttles hard; at or above it the GPU is considered throttling.
+constexpr float kThermalHeadroomSevere = 1.0f;
 
 class DrsPolicy {
 public:
@@ -69,6 +68,17 @@ public:
         thermal_frames = 0;
     }
 
+    /// Re-derives the pacing thresholds from the frame interval the guest asked for, so a 30 FPS
+    /// title is not judged against a 60 FPS budget.
+    void SetTarget(s64 target_ns) {
+        if (target_ns <= 0 || target_ns == cfg.target_frame_ns) {
+            return;
+        }
+        cfg.target_frame_ns = target_ns;
+        cfg.downscale_frame_ns = target_ns * 115 / 100;
+        cfg.upscale_frame_ns = target_ns * 85 / 100;
+    }
+
     /// Feed one frame's present interval. Returns the (possibly unchanged)
     /// current resolution level.
     int Tick(s64 frame_ns, float thermal_headroom = kThermalHeadroomUnavailable) {
@@ -79,10 +89,9 @@ public:
         has_sample = true;
 
         // Thermal pressure acts fast and only downwards: if the forecast says the part is at its
-        // limit, drop one level now. Sustained cooling then resumes normal pacing. Headroom 0.0
-        // counts (the forecast is quantized to 0.1, so exactly 0 means "no headroom left");
-        // anything above the limit as well as the unavailable marker resets the clock.
-        if (thermal_headroom >= 0.0f && thermal_headroom <= kThermalHeadroomLimit) {
+        // limit, drop one level now. Sustained cooling then resumes normal pacing. Anything below
+        // the SEVERE boundary, as well as the unavailable marker, resets the clock.
+        if (thermal_headroom >= kThermalHeadroomSevere) {
             if (++thermal_frames >= cfg.thermal_hang_frames) {
                 thermal_frames = 0;
                 return StepDown();

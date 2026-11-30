@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <boost/container/deque.hpp>
@@ -49,6 +50,9 @@ struct Frame {
     /// asked to wait on render_ready once that submission has been issued.
     u64 present_serial{};
 };
+
+/// Present-interval budget: the guest's swap interval, raised to the user's frame-pacing cap.
+[[nodiscard]] int64_t FramePacingTargetNs();
 
 class PresentManager {
 public:
@@ -109,6 +113,9 @@ private:
 
     void SetImageCount();
 
+    /// Records a landed present: updates last_present_ns and feeds ADPF.
+    void TickPresentClock();
+
 private:
     const vk::Instance& instance;
     Core::Frontend::EmuWindow& render_window;
@@ -134,6 +141,8 @@ private:
     bool use_present_thread;
     std::size_t image_count{};
     std::atomic<std::int64_t> last_present_ns{0};
+    /// Only touched by the thread that presents (and rebuilds the swapchain for) that path.
+    std::chrono::steady_clock::time_point last_present_tp{};
 };
 
 } // namespace Vulkan

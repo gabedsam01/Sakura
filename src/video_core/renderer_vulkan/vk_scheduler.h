@@ -249,17 +249,9 @@ public:
             frame_counter++;
             auto target_time = start_time + frame_interval * frame_counter;
             if (target_time >= now) {
-                const auto sleep_time = target_time - now;
-                // Sleep down to the spin threshold, then busy-wait only the last fraction. The
-                // old "> 1 ms" check spun the full remaining time whenever it was under a
-                // millisecond, burning a core for up to a millisecond every paced frame.
-                constexpr auto spin_threshold = std::chrono::microseconds(250);
-                if (sleep_time > spin_threshold) {
-                    std::this_thread::sleep_for(sleep_time - spin_threshold);
-                }
-                while (std::chrono::steady_clock::now() < target_time) {
-                    std::this_thread::yield();
-                }
+                // Plain sleep: a yield-spin tail kept this nice -20 big-core thread awake for up
+                // to 250 us every paced frame, and the presentation limit needs no sub-ms precision.
+                std::this_thread::sleep_until(target_time);
             } else if (frame_counter > max_frame_count) {
                 frame_counter = 0;
                 start_time = now;
