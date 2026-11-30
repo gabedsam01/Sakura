@@ -40,8 +40,14 @@ class YuzuPhysicalDevice(
         return device.name
     }
 
+    private val guid = device.getGUID()
+
+    // Read on every MotionEvent; motionRanges allocates, so resolve the axes once per device.
+    val axisIds: IntArray = device.motionRanges.map { it.axis }.distinct().toIntArray()
+    val lastAxisValues = FloatArray(axisIds.size) { Float.NaN }
+
     override fun getGUID(): String {
-        return device.getGUID()
+        return guid
     }
 
     override fun getPort(): Int {

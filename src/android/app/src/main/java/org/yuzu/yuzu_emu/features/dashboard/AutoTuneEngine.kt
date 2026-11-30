@@ -304,7 +304,7 @@ class AutoTuneEngine {
      *
      * FPS and frame-time percentiles come from the rolling frametime ring: the core's mean frametime
      * is cumulative since boot and would dilute a 10-second window. Emulation speed comes from
-     * getPerfStats(), whose counters reset on read, so each poll reports the interval just elapsed.
+     * peekPerfStats(), which does not reset the counters the performance overlay reads.
      */
     private suspend fun measure(config: TuneConfig, target: TuneTarget): BenchmarkResult {
         applyConfig(config)
@@ -322,7 +322,6 @@ class AutoTuneEngine {
         // than everything since boot (or since the overlay last read them).
         NativeLibrary.getPerfStats()
 
-        val frametimes = ArrayList<Double>(48 * HISTORY_SAMPLES)
         var speedSum = 0.0
         var speedPolls = 0
         var maxShaders = 0
@@ -332,16 +331,12 @@ class AutoTuneEngine {
             if (elapsed >= WINDOW_MS) break
             ensureEmulationAlive()
 
-            val stats = NativeLibrary.getPerfStats()
-            val speed = stats.getOrElse(3) { 0.0 }
+            val speed = NativeLibrary.peekPerfStats().getOrElse(1) { 0.0 }
             if (speed > 0.0) {
                 speedSum += speed
                 speedPolls++
             }
             val history = NativeLibrary.getFrametimeHistory(HISTORY_SAMPLES)
-            for (ms in history) {
-                if (ms > 0.0) frametimes.add(ms)
-            }
             maxShaders = max(maxShaders, NativeLibrary.getShadersBuilding())
 
             val ringMean = if (history.isNotEmpty()) history.average() else 0.0
@@ -355,6 +350,9 @@ class AutoTuneEngine {
             delay(POLL_MS)
         }
 
+        // Read once at the end: per-poll reads counted frames repeatedly and reached into the
+        // previous candidate's frames.
+        val frametimes = NativeLibrary.getFrametimeHistory(HISTORY_SAMPLES).filter { it > 0.0 }
         val sorted = frametimes.toDoubleArray().sortedArray()
         val meanMs = if (sorted.isNotEmpty()) sorted.average() else 0.0
         val p50 = percentile(sorted, 0.5)

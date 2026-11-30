@@ -91,10 +91,15 @@ object InputHandler {
             else -> return false
         }
 
-        var controllerData = androidControllers[event.device.controllerNumber]
+        val controllerNumber = event.device?.controllerNumber ?: return false
+        var controllerData = androidControllers[controllerNumber]
         if (controllerData == null) {
+            // Keyboards and mice have no controller number; don't rescan devices on every key.
+            if (controllerNumber == 0) {
+                return false
+            }
             updateControllerData()
-            controllerData = androidControllers[event.device.controllerNumber] ?: return false
+            controllerData = androidControllers[controllerNumber] ?: return false
         }
 
         NativeInput.onGamePadButtonEvent(
@@ -107,14 +112,21 @@ object InputHandler {
     }
 
     fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        val controllerData =
-            androidControllers[event.device.controllerNumber] ?: return false
-        event.device.motionRanges.forEach {
+        val controllerNumber = event.device?.controllerNumber ?: return false
+        val controllerData = androidControllers[controllerNumber] ?: return false
+        val axes = controllerData.axisIds
+        val lastValues = controllerData.lastAxisValues
+        for (i in axes.indices) {
+            val value = event.getAxisValue(axes[i])
+            if (value == lastValues[i]) {
+                continue
+            }
+            lastValues[i] = value
             NativeInput.onGamePadAxisEvent(
                 controllerData.getGUID(),
                 controllerData.getPort(),
-                it.axis,
-                event.getAxisValue(it.axis)
+                axes[i],
+                value
             )
         }
         return true

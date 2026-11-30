@@ -242,6 +242,10 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     }
 
     override fun onTouch(v: View, event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Deliver this gesture's MOVEs as they arrive instead of batched to vsync.
+            v.requestUnbufferedDispatch(event)
+        }
         try {
             touchEventListener?.invoke(event)
         } catch (e: Exception) {}

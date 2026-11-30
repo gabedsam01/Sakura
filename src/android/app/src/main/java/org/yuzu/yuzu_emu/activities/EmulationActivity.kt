@@ -27,6 +27,7 @@ import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import androidx.navigation.NavOptions
@@ -87,13 +88,14 @@ class EmulationActivity : SakuraActivity(),
     private lateinit var nfcReader: NfcReader
     private lateinit var inputManager: InputManager
 
-    private var touchDownTime: Long = 0
-    private val maxTapDuration = 500L
-
     private val gyro = FloatArray(3)
     private val accel = FloatArray(3)
     private var motionTimestamp: Long = 0
     private var flipMotionOrientation: Boolean = false
+
+    // Sensor callbacks run here instead of on the main looper that dispatches touch and draws.
+    private val motionThread = HandlerThread("Motion").apply { start() }
+    private val motionHandler = Handler(motionThread.looper)
 
     private val actionPause = "ACTION_EMULATOR_PAUSE"
     private val actionPlay = "ACTION_EMULATOR_PLAY"
@@ -307,6 +309,7 @@ class EmulationActivity : SakuraActivity(),
         CrashReporter.clearEmulationMarker(this)
         super.onDestroy()
         inputManager.unregisterInputDeviceListener(this)
+        motionThread.quitSafely()
         // Starting a foreground service from onDestroy can race backgrounding
         // (ForegroundServiceStartNotAllowedException); never let it crash teardown.
         runCatching { stopForegroundService(this) }
@@ -855,34 +858,15 @@ class EmulationActivity : SakuraActivity(),
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        val navHostFragment = supportFragmentManager.findFragmentById(R.id.fragment_container) as? NavHostFragment
-        val emulationFragment = navHostFragment?.childFragmentManager?.fragments?.firstOrNull() as? org.yuzu.yuzu_emu.fragments.EmulationFragment
-
-        emulationFragment?.let { fragment ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    touchDownTime = System.currentTimeMillis()
-                    // show overlay immediately on touch and cancel timer when only auto-hide is enabled
-                    if (!emulationViewModel.drawerOpen.value &&
-                        BooleanSetting.ENABLE_INPUT_OVERLAY_AUTO_HIDE.getBoolean() &&
-                        !BooleanSetting.HIDE_OVERLAY_ON_CONTROLLER_INPUT.getBoolean()) {
-                        // Only cancel the auto-hide timer; wiping every pending message on the
-                        // fragment handler breaks unrelated callbacks.
-                        fragment.cancelOverlayAutoHide()
-                        fragment.toggleOverlay(true)
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!emulationViewModel.drawerOpen.value) {
-                        val touchDuration = System.currentTimeMillis() - touchDownTime
-
-                        if (touchDuration <= maxTapDuration) {
-                            fragment.handleScreenTap(false)
-                        } else {
-                            // just start the auto-hide timer without toggling visibility
-                            fragment.handleScreenTap(true)
-                        }
-                    }
+        // Taps (UP/CANCEL) are handled once, by the input overlay's touchEventListener.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && !emulationViewModel.drawerOpen.value) {
+            findEmulationFragment()?.let { fragment ->
+                // show overlay immediately on touch and cancel timer when only auto-hide is enabled
+                if (fragment.overlayAutoHideEnabled && !fragment.hideOverlayOnControllerInput) {
+                    // Only cancel the auto-hide timer; wiping every pending message on the
+                    // fragment handler breaks unrelated callbacks.
+                    fragment.cancelOverlayAutoHide()
+                    fragment.toggleOverlay(true)
                 }
             }
         }
@@ -958,10 +942,20 @@ class EmulationActivity : SakuraActivity(),
         // Low-spec devices and emulators often lack a gyro/accel: a null Sensor passed to
         // registerListener aborts the resume (Unable to resume activity).
         if (gyroSensor != null) {
-            sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(
+                this,
+                gyroSensor,
+                SensorManager.SENSOR_DELAY_GAME,
+                motionHandler
+            )
         }
         if (accelSensor != null) {
-            sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(
+                this,
+                accelSensor,
+                SensorManager.SENSOR_DELAY_GAME,
+                motionHandler
+            )
         }
     }
 

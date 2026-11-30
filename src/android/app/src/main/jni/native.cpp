@@ -828,20 +828,30 @@ extern "C" {
 
 void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceChanged(JNIEnv* env, jobject instance,
                                                           [[maybe_unused]] jobject surf) {
-    // Deliberately does not release the window it replaces. There is no surfaceCreated handler, so
-    // this is the only acquirer, and EmuWindow_Android/SurfaceChanged hand the pointer to the render
-    // thread asynchronously: dropping the ref here can free the BufferQueue under a live Vulkan
-    // surface, which shows up as repeated swapchain-loss churn and a large frame-rate drop. The
-    // extra reference is the lesser evil until the render thread stops using it.
-    EmulationSession::GetInstance().SetNativeWindow(ANativeWindow_fromSurface(env, surf));
-    EmulationSession::GetInstance().SurfaceChanged();
+    // This is the only acquirer, and the session holds exactly one reference: the current window.
+    // A replaced window is released only after EmuWindow_Android points at its successor, since the
+    // render thread rebuilds its Vulkan surface from that pointer on VK_ERROR_SURFACE_LOST_KHR.
+    auto& session = EmulationSession::GetInstance();
+    ANativeWindow* const window = ANativeWindow_fromSurface(env, surf);
+    if (!window) {
+        return;
+    }
+    ANativeWindow* const previous = session.NativeWindow();
+    if (window == previous) {
+        // Same Surface (resize/unpause): ANativeWindow_fromSurface took an extra reference.
+        ANativeWindow_release(window);
+    } else {
+        session.SetNativeWindow(window);
+    }
+    session.SurfaceChanged();
+    if (previous && previous != window) {
+        ANativeWindow_release(previous);
+    }
 }
 
 void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceDestroyed(JNIEnv* env, jobject instance) {
-    if (auto* native_window = EmulationSession::GetInstance().NativeWindow(); native_window) {
-        ANativeWindow_release(native_window);
-    }
-    EmulationSession::GetInstance().SetNativeWindow(nullptr);
+    // Keeps the retired window referenced: EmuWindow_Android and the present thread may still use
+    // it, and the renderer cannot take a null window. surfaceChanged releases it when replaced.
 }
 
 void Java_org_yuzu_yuzu_1emu_NativeLibrary_setAppDirectory(JNIEnv* env, jobject instance,

@@ -97,77 +97,19 @@ void EmuWindow_Android::UpdateObservedFrameRate() {
     m_last_frame_display_time = now;
 }
 
-float EmuWindow_Android::QuantizeFrameRateHint(float frame_rate) {
-    if (!std::isfinite(frame_rate) || frame_rate <= 0.0f) {
-        return 0.0f;
-    }
-
-    frame_rate = std::clamp(frame_rate, 1.0f, 240.0f);
-
-    constexpr float Step = 0.5f;
-    return std::round(frame_rate / Step) * Step;
-}
-
-float EmuWindow_Android::GetFrameTimeVerifiedHint() const {
-    if (!EmulationSession::GetInstance().IsRunning()) {
-        return 0.0f;
-    }
-
-    const double frame_time_scale =
-        EmulationSession::GetInstance().System().GetPerfStats().GetLastFrameTimeScale();
-    if (!std::isfinite(frame_time_scale) || frame_time_scale <= 0.0) {
-        return 0.0f;
-    }
-
-    const float verified_rate =
-        std::clamp(60.0f / static_cast<float>(frame_time_scale), 0.0f, 240.0f);
-    return QuantizeFrameRateHint(verified_rate);
-}
-
 float EmuWindow_Android::GetFrameRateHint() const {
     const float observed_rate = std::clamp(m_smoothed_present_rate, 0.0f, 240.0f);
 
-    if (m_last_frame_rate_hint > 0.0f && observed_rate > 0.0f) {
-        const float tolerance = std::max(m_last_frame_rate_hint * 0.12f, 4.0f);
-        if (std::fabs(observed_rate - m_last_frame_rate_hint) <= tolerance) {
-            return m_last_frame_rate_hint;
-        }
-    }
-
-    // GetFrameTimeVerifiedHint takes PerfStats::object_mutex - which the emulation thread already
-    // holds twice per system frame - and dereferences the perf_stats optional that shutdown
-    // disengages. It used to run before the early-out above, so every steady-state frame paid a
-    // contended lock and a driver-independent lookup for a value that was then thrown away.
-    const float observed_hint = QuantizeFrameRateHint(observed_rate);
-    if (observed_hint > 0.0f) {
-        const float frame_time_verified_hint = GetFrameTimeVerifiedHint();
-        if (frame_time_verified_hint > 0.0f) {
-            const float tolerance = std::max(observed_hint * 0.20f, 3.0f);
-            if (std::fabs(observed_hint - frame_time_verified_hint) <= tolerance) {
-                return QuantizeFrameRateHint((observed_hint + frame_time_verified_hint) * 0.5f);
-            }
-        }
-        return observed_hint;
-    }
-
-    if (const float frame_time_verified_hint = GetFrameTimeVerifiedHint();
-        frame_time_verified_hint > 0.0f) {
-        return frame_time_verified_hint;
-    }
-
-    constexpr float NominalFrameRate = 60.0f;
-    if (!Settings::values.use_speed_limit.GetValue()) {
-        return NominalFrameRate;
-    }
-
-    const u16 speed_limit = Settings::SpeedLimit();
-    if (speed_limit == 0) {
+    // Snap to the game's cadence instead of following a dipping average, which made the OS pick
+    // odd panel modes. Unlocked rates (>= 90) and rates short of their cadence get no preference.
+    if (observed_rate >= 90.0f) {
         return 0.0f;
     }
-
-    const float speed_limited_rate =
-        NominalFrameRate * (static_cast<float>(std::min<u16>(speed_limit, 100)) / 100.0f);
-    return QuantizeFrameRateHint(speed_limited_rate);
+    const float cadence = observed_rate >= 45.0f ? 60.0f : observed_rate >= 22.0f ? 30.0f : 0.0f;
+    if (observed_rate < cadence * 0.9f) {
+        return 0.0f;
+    }
+    return cadence;
 }
 
 void EmuWindow_Android::UpdateFrameRateHint() {
