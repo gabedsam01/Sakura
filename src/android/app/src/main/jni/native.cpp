@@ -824,13 +824,17 @@ jint InitFFmpegOnLoad(JavaVM* vm) {
 }
 }
 
+// Window replaced by the last surfaceChanged, kept referenced for one more replacement because the
+// present thread can still be using it (frame-rate hint, surface-loss recovery). UI thread only.
+static ANativeWindow* s_retired_window{};
+
 extern "C" {
 
 void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceChanged(JNIEnv* env, jobject instance,
                                                           [[maybe_unused]] jobject surf) {
     // This is the only acquirer, and the session holds exactly one reference: the current window.
-    // A replaced window is released only after EmuWindow_Android points at its successor, since the
-    // render thread rebuilds its Vulkan surface from that pointer on VK_ERROR_SURFACE_LOST_KHR.
+    // A replaced window is retired, not released, since the render thread may still read it after
+    // EmuWindow_Android points at its successor; it is released on the next replacement.
     auto& session = EmulationSession::GetInstance();
     ANativeWindow* const window = ANativeWindow_fromSurface(env, surf);
     if (!window) {
@@ -845,7 +849,10 @@ void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceChanged(JNIEnv* env, jobject i
     }
     session.SurfaceChanged();
     if (previous && previous != window) {
-        ANativeWindow_release(previous);
+        if (s_retired_window) {
+            ANativeWindow_release(s_retired_window);
+        }
+        s_retired_window = previous;
     }
 }
 

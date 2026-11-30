@@ -793,14 +793,18 @@ struct Memory::Impl {
         }
         const size_t core = system.GetCurrentHostThreadID();
         // Non-core threads (HLE services, GPU) have no per-core slot. Unlike the write path they
-        // get thread-local state instead of sys_core_guard: OnCPURead blocks on the GPU thread,
-        // and holding a lock across that wait could deadlock against it.
-        thread_local VideoCore::RasterizerDownloadArea host_thread_area{};
+        // get a thread-local scratch instead of sys_core_guard: OnCPURead blocks on the GPU thread,
+        // and holding a lock across that wait could deadlock against it. They cache no download
+        // area: a thread_local one would outlive Memory::Reset and report stale hits.
         thread_local Common::ScratchBuffer<u32> host_thread_scratch;
         const bool is_core = core < Core::Hardware::NUM_CPU_CORES;
-        auto& current_area = is_core ? rasterizer_read_areas[core] : host_thread_area;
         auto& scratch = is_core ? scratch_buffers[core] : host_thread_scratch;
         gpu_device_memory->ApplyOpOnPointer(p, scratch, [&](DAddr address) {
+            if (!is_core) {
+                (void)system.GPU().OnCPURead(address, size);
+                return;
+            }
+            auto& current_area = rasterizer_read_areas[core];
             const DAddr end_address = address + size;
             if (current_area.start_address <= address && end_address <= current_area.end_address)
                 [[likely]] {

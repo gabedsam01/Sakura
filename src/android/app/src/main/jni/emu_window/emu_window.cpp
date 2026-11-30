@@ -101,15 +101,12 @@ float EmuWindow_Android::GetFrameRateHint() const {
     const float observed_rate = std::clamp(m_smoothed_present_rate, 0.0f, 240.0f);
 
     // Snap to the game's cadence instead of following a dipping average, which made the OS pick
-    // odd panel modes. Unlocked rates (>= 90) and rates short of their cadence get no preference.
+    // odd panel modes. Unlocked rates (>= 90) get no preference; dips keep their cadence, since a
+    // 0 hint bypasses the vote logic and would flap the panel mode.
     if (observed_rate >= 90.0f) {
         return 0.0f;
     }
-    const float cadence = observed_rate >= 45.0f ? 60.0f : observed_rate >= 22.0f ? 30.0f : 0.0f;
-    if (observed_rate < cadence * 0.9f) {
-        return 0.0f;
-    }
-    return cadence;
+    return observed_rate >= 45.0f ? 60.0f : observed_rate >= 22.0f ? 30.0f : 0.0f;
 }
 
 void EmuWindow_Android::UpdateFrameRateHint() {

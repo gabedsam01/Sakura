@@ -129,7 +129,8 @@ static std::atomic<size_t> g_ntids{0};
 // big.LITTLE core just burns a sibling's time with no backoff.
 static std::mutex g_tid_mutex;
 static Adpf g_adpf;
-// Set when Init fails so dlsym/createSession are not retried on every present; AdpfPurge clears it.
+// Set when Init fails so dlsym/createSession are not retried on every present; AdpfReset and
+// AdpfPurge clear it.
 static bool g_init_failed{false};
 static constexpr int64_t kGuestFrameDefaultNs = 16'666'667;
 static std::atomic<int64_t> g_guest_frame_ns{kGuestFrameDefaultNs};
@@ -210,6 +211,7 @@ void AdpfRegisterThread(int32_t tid) {
 void AdpfReset() {
     std::lock_guard lock{g_tid_mutex};
     g_adpf.Reset();
+    g_init_failed = false;
 }
 
 void AdpfPurge() {

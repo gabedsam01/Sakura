@@ -175,11 +175,14 @@ bool ArmNce::HandleGuestAccessFault(GuestContext* guest_ctx, void* raw_info, voi
 }
 
 namespace {
-// Chain a host fault to the handler installed before ours; without a usable siginfo handler,
-// die through the default action instead of calling a null or non-siginfo pointer.
+// Chain a host fault to the handler installed before ours, in whichever form it was installed;
+// without a real handler, die through the default action instead of calling SIG_DFL/SIG_IGN.
 void ChainHostFault(const struct sigaction& orig, int sig, void* raw_info, void* raw_context) {
-    if ((orig.sa_flags & SA_SIGINFO) && orig.sa_handler != SIG_DFL && orig.sa_handler != SIG_IGN) {
-        return orig.sa_sigaction(sig, static_cast<siginfo_t*>(raw_info), raw_context);
+    if (orig.sa_handler != SIG_DFL && orig.sa_handler != SIG_IGN) {
+        if (orig.sa_flags & SA_SIGINFO) {
+            return orig.sa_sigaction(sig, static_cast<siginfo_t*>(raw_info), raw_context);
+        }
+        return orig.sa_handler(sig);
     }
     struct sigaction default_action {};
     default_action.sa_handler = SIG_DFL;

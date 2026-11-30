@@ -22,8 +22,8 @@ namespace Common {
 ///   are slow (recover less aggressively to avoid oscillating).
 /// - Short spikes are ignored: the decision looks at an EMA of frame times, so
 ///   a single loading hitch does not drop the resolution.
-/// - Thermal headroom at the SEVERE boundary forces a downstep only, once per
-///   cooldown: the GPU is throttling and dropping pixels now is cheaper than
+/// - Thermal headroom approaching the SEVERE boundary forces a downstep only, once per
+///   cooldown: the GPU is about to throttle and dropping pixels now is cheaper than
 ///   huge frame spikes later. Unavailable headroom (reported by callers as a
 ///   large negative value) is ignored entirely.
 
@@ -51,8 +51,8 @@ constexpr DrsConfig MakeDefaultDrsConfig(int min_level, int max_level) {
 /// Feedback value when the platform has no thermal headroom source.
 constexpr float kThermalHeadroomUnavailable = -1000.0f;
 /// AThermal_getThermalHeadroom is ~0 when cool and reaches 1.0 at THERMAL_STATUS_SEVERE, where
-/// the platform throttles hard; at or above it the GPU is considered throttling.
-constexpr float kThermalHeadroomSevere = 1.0f;
+/// the platform throttles hard; step down just before that, while there is still headroom.
+constexpr float kThermalHeadroomNearSevere = 0.9f;
 
 class DrsPolicy {
 public:
@@ -90,8 +90,8 @@ public:
 
         // Thermal pressure acts fast and only downwards: if the forecast says the part is at its
         // limit, drop one level now. Sustained cooling then resumes normal pacing. Anything below
-        // the SEVERE boundary, as well as the unavailable marker, resets the clock.
-        if (thermal_headroom >= kThermalHeadroomSevere) {
+        // the near-SEVERE threshold, as well as the unavailable marker, resets the clock.
+        if (thermal_headroom >= kThermalHeadroomNearSevere) {
             if (++thermal_frames >= cfg.thermal_hang_frames) {
                 thermal_frames = 0;
                 return StepDown();

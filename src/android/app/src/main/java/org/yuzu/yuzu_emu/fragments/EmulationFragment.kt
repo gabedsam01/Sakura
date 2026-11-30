@@ -2872,7 +2872,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                     overlayTouchActive = event.pointerCount > 1
-                    if (!overlayTouchActive) handleScreenTap(isLongTap = false)
+                    if (!overlayTouchActive) {
+                        handleScreenTap(isLongTap = event.eventTime - event.downTime > 500)
+                    }
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     overlayTouchActive = false

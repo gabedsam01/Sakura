@@ -614,7 +614,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
 }
 
 void GraphicsPipeline::WaitForBuild() {
-    if (is_built.load(std::memory_order::relaxed)) {
+    if (is_built.load(std::memory_order::acquire)) {
         return;
     }
     std::unique_lock lock{build_mutex};
@@ -625,7 +625,7 @@ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                                      const RenderAreaPushConstant& render_area) {
     scheduler.RequestRenderpass(texture_cache.GetFramebuffer(), uses_general_render_pass,
                                 uses_feedback_render_pass);
-    if (!is_built.load(std::memory_order::relaxed)) {
+    if (!is_built.load(std::memory_order::acquire)) {
         // Block the render thread here, NOT inside a scheduler command lambda. Recording
         // build_condvar.wait onto VulkanWorker froze the worker mid-command-buffer, preventing
         // already-recorded draws before it from being submitted and blocking all subsequent frames
